@@ -1,0 +1,255 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Live Sign Language Typist</title>
+    <style>
+        body {
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+            text-align: center;
+            background-color: #1e1e2f;
+            color: white;
+            margin: 0;
+            padding: 20px;
+        }
+        h1 { color: #4CAF50; margin-bottom: 5px; }
+        p { color: #aaa; margin-top: 0; }
+        
+        #main-container {
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            gap: 20px;
+            max-width: 800px;
+            margin: 0 auto;
+        }
+
+        #video-container {
+            width: 100%;
+            max-width: 640px;
+            border: 4px solid #4CAF50;
+            border-radius: 12px;
+            overflow: hidden;
+            background-color: black;
+            position: relative;
+        }
+        video {
+            width: 100%;
+            height: auto;
+            display: block;
+            transform: scaleX(-1);
+        }
+
+        /* The Live Letter Box */
+        #live-box {
+            position: absolute;
+            top: 10px;
+            right: 10px;
+            background-color: rgba(0, 0, 0, 0.7);
+            padding: 10px 20px;
+            border-radius: 8px;
+            border: 2px solid #FFD700;
+        }
+        #result {
+            font-size: 3em;
+            font-weight: bold;
+            color: #FFD700;
+            line-height: 1;
+        }
+        #hold-progress {
+            font-size: 0.8em;
+            color: white;
+        }
+
+        /* The Sentence Building Box */
+        #word-box {
+            width: 100%;
+            background-color: #2a2a40;
+            border-radius: 10px;
+            padding: 20px;
+            box-shadow: 0 4px 6px rgba(0,0,0,0.3);
+            box-sizing: border-box;
+        }
+        #accumulated-text {
+            font-size: 2.5em;
+            font-weight: bold;
+            color: white;
+            min-height: 60px;
+            word-wrap: break-word;
+            margin-bottom: 15px;
+            letter-spacing: 2px;
+        }
+
+        /* Controls */
+        .controls {
+            display: flex;
+            justify-content: center;
+            gap: 10px;
+        }
+        button {
+            padding: 12px 24px;
+            font-size: 1.1em;
+            font-weight: bold;
+            border: none;
+            border-radius: 8px;
+            cursor: pointer;
+            transition: 0.2s;
+        }
+        .btn-space { background-color: #4CAF50; color: white; }
+        .btn-space:hover { background-color: #45a049; }
+        .btn-back { background-color: #f39c12; color: white; }
+        .btn-back:hover { background-color: #d68910; }
+        .btn-clear { background-color: #e74c3c; color: white; }
+        .btn-clear:hover { background-color: #c0392b; }
+
+        #status { color: #aaa; margin-top: 15px; }
+    </style>
+</head>
+<body>
+
+    <h1>👋 Sign Language Typist</h1>
+    <p>Hold a sign for 1 second to type it. Drop your hand to reset!</p>
+
+    <div id="main-container">
+        
+        <div id="video-container">
+            <video id="webcam" autoplay playsinline></video>
+            <div id="live-box">
+                <div id="result">-</div>
+                <div id="hold-progress">Detecting...</div>
+            </div>
+        </div>
+        
+        <div id="word-box">
+            <div style="color:#aaa; font-size:0.9em; margin-bottom:5px;">Your Text:</div>
+            <div id="accumulated-text"></div>
+            
+            <div class="controls">
+                <button class="btn-space" onclick="addSpace()">Space [ _ ]</button>
+                <button class="btn-back" onclick="backspace()">Backspace</button>
+                <button class="btn-clear" onclick="clearText()">Clear All</button>
+            </div>
+        </div>
+
+        <div id="status">Connecting to Hugging Face AI...</div>
+    </div>
+
+    <canvas id="canvas" style="display:none;"></canvas>
+
+    <script type="module">
+        import { client } from "https://cdn.jsdelivr.net/npm/@gradio/client/dist/index.min.js";
+
+        const video = document.getElementById('webcam');
+        const canvas = document.getElementById('canvas');
+        const ctx = canvas.getContext('2d');
+        
+        const resultText = document.getElementById('result');
+        const progressText = document.getElementById('hold-progress');
+        const accumulatedTextDiv = document.getElementById('accumulated-text');
+        const statusText = document.getElementById('status');
+
+        let hfApp = null; 
+        let isPredicting = false;
+
+        // --- Typing Logic Variables ---
+        let currentSentence = "";
+        let currentStableLetter = "-";
+        let letterHoldCount = 0;
+        let lastTypedLetter = "";
+        const FRAMES_TO_CONFIRM = 2; // How many frames to hold a letter before typing it
+
+        // Button Functions (Exposed to global window so HTML buttons can click them)
+        window.addSpace = () => { currentSentence += " "; updateTextDisplay(); };
+        window.backspace = () => { currentSentence = currentSentence.slice(0, -1); updateTextDisplay(); };
+        window.clearText = () => { currentSentence = ""; updateTextDisplay(); };
+        
+        function updateTextDisplay() {
+            // Show a blinking cursor if empty
+            accumulatedTextDiv.innerText = currentSentence || "|"; 
+        }
+        updateTextDisplay();
+
+        // 1. Turn on the Webcam
+        navigator.mediaDevices.getUserMedia({ video: { width: 640, height: 480 } })
+            .then(stream => { video.srcObject = stream; })
+            .catch(err => {
+                console.error("Camera error:", err);
+                statusText.innerText = "Camera Access Denied";
+            });
+
+        // 2. Connect to Hugging Face
+        async function connectAI() {
+            try {
+                hfApp = await client("superV045/sign-language-api");
+                statusText.innerText = "AI Connected! Start signing.";
+                statusText.style.color = "#4CAF50";
+                predictLoop();
+            } catch (error) {
+                statusText.innerText = "Failed to connect to AI. Refresh the page.";
+                statusText.style.color = "red";
+            }
+        }
+
+        // 3. The Continuous Loop
+        async function predictLoop() {
+            if (isPredicting || !hfApp) return;
+            isPredicting = true;
+
+            canvas.width = video.videoWidth;
+            canvas.height = video.videoHeight;
+            ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+
+            canvas.toBlob(async (blob) => {
+                try {
+                    const result = await hfApp.predict("/predict", [blob]);
+                    const letter = result.data[0];
+                    
+                    // Update the live camera overlay
+                    resultText.innerText = letter;
+
+                    // --- THE TYPING LOGIC ---
+                    if (letter !== "-") {
+                        // If holding the same letter...
+                        if (letter === currentStableLetter) {
+                            letterHoldCount++;
+                            
+                            // Visual feedback for holding
+                            let dots = ".".repeat(letterHoldCount % 4);
+                            progressText.innerText = `Holding${dots}`;
+
+                            // If held long enough AND we haven't already typed this exact instance of the letter
+                            if (letterHoldCount === FRAMES_TO_CONFIRM && letter !== lastTypedLetter) {
+                                currentSentence += letter;
+                                updateTextDisplay();
+                                lastTypedLetter = letter; // Lock it so it doesn't spam
+                                progressText.innerText = "Added!";
+                            }
+                        } else {
+                            // Switched to a new letter, start counting from 1
+                            currentStableLetter = letter;
+                            letterHoldCount = 1;
+                            progressText.innerText = "Detecting...";
+                        }
+                    } else {
+                        // Hand is put down or missing. 
+                        // We MUST reset the lastTypedLetter so they can type double letters (like 'LL')
+                        lastTypedLetter = "";
+                        currentStableLetter = "-";
+                        letterHoldCount = 0;
+                        progressText.innerText = "Waiting for hand...";
+                    }
+
+                } catch (error) {
+                    console.log("Prediction skipped this frame.");
+                } finally {
+                    isPredicting = false;
+                    setTimeout(predictLoop, 200); 
+                }
+            }, 'image/jpeg');
+        }
+
+        connectAI();
+    </script>
+</body>
+</html>
